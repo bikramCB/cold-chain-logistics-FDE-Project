@@ -66,6 +66,14 @@ CITIES = (
     ("Inland Empire", 33.85, 34.35, -117.80, -116.90),
 )
 
+# Words between "shipment" and a city that mean the city is a destination,
+# not the truck's current GPS fix. The rule book sends overflow freight to
+# the Inland Empire Overflow Depot in San Bernardino.
+_DESTINATION_GAP = re.compile(
+    r"\b(?:to|toward|towards|divert\w*|rerout\w*|depot|overflow)\b",
+    re.IGNORECASE,
+)
+
 SAFE_LINE = ("fine", "safe", "within range", "within the allowed", "does not violate", "no breach", "compliant")
 UNSAFE_LINE = ("too warm", "too hot", "breach", "violat", "out of range", "unsafe", "exceed")
 
@@ -174,7 +182,9 @@ def correction_message(issues: list[str]) -> str:
         "Write the answer again using only those records.\n"
         f"{lines}\n"
         f"If a cargo temperature is above {FRESH_PERISHABLE_MAX_C:g}°C, say the cargo is too warm. "
-        "Name only a city that matches the coordinates."
+        "On the Where line, name a city only when it matches the coordinates. "
+        "A depot in the action steps, including the Inland Empire Overflow Depot in San Bernardino, "
+        "is a destination from the rule book."
     )
 
 
@@ -322,17 +332,36 @@ def _cargo_safety_label(text: str) -> str | None:
     return None
 
 
+def _findings_text(text: str) -> str:
+    """Verdict and findings. Action steps quote SOP destinations."""
+    return re.split(r"what to do next", text, maxsplit=1, flags=re.I)[0]
+
+
 def _location_claims(text: str) -> list[str]:
+    """Cities the answer treats as the shipment's current location.
+
+    The Where line is always a location claim. A "shipment in <city>" phrase
+    in the findings is too, unless the words between them send the freight
+    somewhere (divert to a depot). "What to do next" is not scanned: the
+    Inland Empire Overflow Depot in San Bernardino is a rule-book destination,
+    not a claim that the truck is there now.
+    """
+    findings = _findings_text(text)
     found: list[str] = []
     for name, *_rest in CITIES:
         city = re.escape(name)
         where = re.search(rf"Where:\s*[^\n]*\b{city}\b", text, flags=re.I)
-        placed = re.search(
+        placed = False
+        for match in re.finditer(
             rf"\b(?:shipment|shipments|truck|cargo|trailer|vehicle|fleet)\b"
-            rf"[^\n.]{{0,80}}\b(?:in|near|around|at)\s+{city}\b",
-            text,
+            rf"(?P<gap>[^\n.]{{0,80}})\b(?:in|near|around|at)\s+{city}\b",
+            findings,
             flags=re.I,
-        )
+        ):
+            if _DESTINATION_GAP.search(match.group("gap")):
+                continue
+            placed = True
+            break
         if where or placed:
             found.append(name)
     return found
@@ -386,9 +415,38 @@ if __name__ == "__main__":
         "- Cargo temperature: 3.0°C, fine\n- Where: Los Angeles\n"
         "### What to do next\nIf the cargo is too warm, restart the cooling unit."
     )
+    ducor_traces = [{
+        "type": "tool_output",
+        "name": "query_telemetry_db",
+        "content": (
+            "COLUMNS: Latitude, Longitude, Current_Temperature_C\n"
+            "(36.01723361, -118.9517557, 39.99988649)\n"
+        ),
+    }, {
+        "type": "tool_output",
+        "name": "fetch_corridor_conditions",
+        "content": "Target GPS: 36.01723361, -118.9517557\nExternal Temp: 5.7°C\n",
+    }]
+    diversion_answer = (
+        "### What this means\nThe cargo is too warm.\n"
+        "### What we found\n"
+        "- Where: Ducor, California (36.0172, -118.9518)\n"
+        "- Cargo temperature: 40.0°C, too warm\n"
+        "- Weather and traffic: Outside temperature is cold at 5.7°C, "
+        "but port congestion is extremely high at 9.93.\n"
+        "### What to do next\n"
+        "Divert the shipment to the Inland Empire Overflow Depot in San Bernardino.\n"
+    )
+    wrong_where = (
+        "The cargo is too warm.\n"
+        "- Cargo temperature: 40.0°C, too warm\n"
+        "- Where: San Bernardino\n"
+    )
     checks.append(("warm labeled safe", bool(check_answer(safe_answer, warm_traces))))
     checks.append(("warm labeled warm", check_answer(good_answer, warm_traces) == []))
     checks.append(("rule quote ignored", check_answer(cool_answer, cool_traces) == []))
+    checks.append(("sop depot allowed", check_answer(diversion_answer, ducor_traces) == []))
+    checks.append(("wrong where blocked", any("San Bernardino" in item for item in check_answer(wrong_where, ducor_traces))))
     for name, ok in checks:
         print(("PASS " if ok else "FAIL ") + name)
     if not all(ok for _, ok in checks):

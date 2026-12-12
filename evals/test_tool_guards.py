@@ -78,6 +78,47 @@ def test_failure_text_is_marked_for_the_audit_log():
     assert not is_tool_failure("COLUMNS: Latitude\n(33.8,)")
 
 
+def test_sop_diversion_to_san_bernardino_is_not_a_location_claim():
+    traces = [{
+        "type": "tool_output",
+        "name": "query_telemetry_db",
+        "content": (
+            "COLUMNS: Latitude, Longitude, Current_Temperature_C\n"
+            "(36.01723361, -118.9517557, 39.99988649)\n"
+        ),
+    }, {
+        "type": "tool_output",
+        "name": "fetch_corridor_conditions",
+        "content": "Target GPS: 36.01723361, -118.9517557\nExternal Temp: 5.7°C\n",
+    }]
+    answer = (
+        "### What this means\nThe cargo is too warm.\n"
+        "### What we found\n"
+        "- Where: Ducor, California (36.0172, -118.9518)\n"
+        "- Cargo temperature: 40.0°C, too warm\n"
+        "Outside temperature is 5.7°C.\n"
+        "### What to do next\n"
+        "Divert the shipment to the Inland Empire Overflow Depot in San Bernardino.\n"
+    )
+    assert check_answer(answer, traces) == []
+
+    misplaced = (
+        "The cargo is too warm.\n"
+        "- Cargo temperature: 40.0°C, too warm\n"
+        "- Where: San Bernardino\n"
+    )
+    issues = check_answer(misplaced, traces)
+    assert any("San Bernardino" in item for item in issues)
+
+    body_claim = (
+        "The cargo is too warm.\n"
+        "- Cargo temperature: 40.0°C, too warm\n"
+        "The shipment is in San Bernardino.\n"
+    )
+    issues = check_answer(body_claim, traces)
+    assert any("San Bernardino" in item for item in issues)
+
+
 def test_unreadable_shipment_records_block_a_cargo_claim():
     traces = [{
         "type": "tool_output",
