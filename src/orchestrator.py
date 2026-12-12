@@ -40,6 +40,18 @@ from src.agent_tools import (
 class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
 
+MAX_HISTORY_MESSAGES = int(os.getenv("AGENT_MAX_HISTORY_MESSAGES", "8"))
+
+
+def trim_messages_for_llm(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """Keep the system prompt and the most recent turns so SQL dumps do not balloon tokens."""
+    system_messages = [msg for msg in messages if isinstance(msg, SystemMessage)]
+    rest = [msg for msg in messages if not isinstance(msg, SystemMessage)]
+    if len(rest) <= MAX_HISTORY_MESSAGES:
+        return [*system_messages, *rest]
+    return [*system_messages, *rest[-MAX_HISTORY_MESSAGES:]]
+
+
 # ==========================================
 # 2. FACTORY INITIALIZATION: AGENT REASONER LLM
 # ==========================================
@@ -106,6 +118,7 @@ def reasoning_node(state: AgentState):
     messages = list(state["messages"])
     if not messages or not isinstance(messages[0], SystemMessage):
         messages = [SystemMessage(content=system_instructions), *messages]
+    messages = trim_messages_for_llm(messages)
     response = llm_with_tools.invoke(messages)
     return {"messages": [response]}
 

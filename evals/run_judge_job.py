@@ -5,6 +5,7 @@ rows, token counts, and cache age that were written for that same turn.
 """
 import json
 import os
+import re
 import urllib.parse
 from datetime import datetime, timezone
 
@@ -105,6 +106,170 @@ def _tool_failed(content: str) -> bool:
     return lowered.startswith("error") or "retrieval error" in lowered
 
 
+CORRECTION_PREFIX = "Your last answer conflicts with the records you already retrieved."
+KNOWN_TOOLS = (
+    "query_telemetry_db",
+    "fetch_corridor_conditions",
+    "search_compliance_sop",
+)
+_SOP_ONLY = re.compile(
+    r"rule book only|company rules? only|sop only|"
+    r"tier\s*[12]|escalation",
+    re.I,
+)
+_FLEET_HINT = re.compile(
+    r"\b(shipment|shipments|truck|trucks|fleet|cargo|trailer|"
+    r"highest|near |latitude|longitude|congestion|delay|high risk|"
+    r"temperature|active)\b",
+    re.I,
+)
+_WEATHER_HINT = re.compile(r"\b(weather|corridor|forecast|road)\b", re.I)
+_SOP_HINT = re.compile(
+    r"\b(rule|sop|policy|protocol|perishable|escalat|tier|"
+    r"divert|should i do|what to do|rule book)\b",
+    re.I,
+)
+
+
+def _row_item(row) -> dict:
+    return {
+        "timestamp": row["Timestamp"],
+        "node": _text(row["NodeExecuted"]),
+        "tool": _text(row["ToolName"]),
+        "content": _text(row["Content"]),
+    }
+
+
+def gradable_turn_timestamps(session_frame: pd.DataFrame) -> set:
+    """Timestamps of reasoner_final rows that were shown to the dispatcher.
+
+    Drafts that triggered output_guard retry, or the last draft before output_guard
+    blocked, are excluded.
+    """
+    rows = [_row_item(row) for _, row in session_frame.iterrows()]
+    gradable: set = set()
+    finals = [index for index, row in enumerate(rows) if row["node"] == "reasoner_final"]
+    for final_index in finals:
+        shown = True
+        for later in rows[final_index + 1 :]:
+            node = later["node"]
+            tool = later["tool"]
+            if node == "output_guard" and tool == "retry":
+                shown = False
+                break
+            if node == "output_guard" and tool == "blocked":
+                shown = False
+                break
+            if node == "user_question" and CORRECTION_PREFIX not in later["content"]:
+                break
+        if shown:
+            gradable.add(rows[final_index]["timestamp"])
+    return gradable
+
+
+def expected_tools(question: str) -> tuple[set[str], set[str]]:
+    """Required tools and tools that must not be called for this question."""
+    text = question or ""
+    low = text.lower()
+    sop_only = bool(re.search(r"rule book only|company rules? only|sop only", low))
+    if not sop_only and _SOP_ONLY.search(text) and not _FLEET_HINT.search(text):
+        sop_only = True
+    if sop_only:
+        return {"search_compliance_sop"}, {
+            "query_telemetry_db",
+            "fetch_corridor_conditions",
+        }
+
+    required: set[str] = set()
+    if _FLEET_HINT.search(text):
+        required.add("query_telemetry_db")
+    if _WEATHER_HINT.search(text):
+        required.add("fetch_corridor_conditions")
+        if "query_telemetry_db" not in required and not re.search(
+            r"latitud|longitud|coordinate", low
+        ):
+            required.add("query_telemetry_db")
+    if _SOP_HINT.search(text):
+        required.add("search_compliance_sop")
+    return required, set()
+
+
+def tools_called(rows: list[dict]) -> list[str]:
+    return [
+        item["tool"]
+        for item in rows
+        if item["node"] == "tools" and item["tool"] in KNOWN_TOOLS
+    ]
+
+
+def first_pass_rows(episode: list[dict]) -> list[dict]:
+    for index, item in enumerate(episode):
+        if item["node"] == "reasoner_final":
+            return episode[: index + 1]
+    return episode
+
+
+def tool_selection_accuracy(
+    question: str, first_pass: list[dict], cache_hit: bool
+) -> int:
+    """1–5: required tools present, extras (especially on SOP-only questions) penalized."""
+    required, forbidden = expected_tools(question)
+    used = set(tools_called(first_pass))
+    if cache_hit:
+        used.add("search_compliance_sop")
+    if not required:
+        return 5 if used else 3
+
+    missing = required - used
+    extra_forbidden = used & forbidden
+    extra = used - required - forbidden
+    if missing and extra_forbidden:
+        return 1
+    if extra_forbidden:
+        return 2
+    if missing:
+        return 1 if missing == required else 2
+    if extra:
+        return 4
+    return 5
+
+
+def episode_around_final(items: list[dict], final_index: int) -> list[dict]:
+    start = 0
+    for index in range(final_index, -1, -1):
+        if (
+            items[index]["node"] == "user_question"
+            and CORRECTION_PREFIX not in items[index]["content"]
+        ):
+            start = index
+            break
+    end = final_index + 1
+    while end < len(items) and items[end]["node"] in ("response_meta", "output_guard"):
+        end += 1
+    return items[start:end]
+
+
+def behavior_metrics(episode: list[dict], cache_hit: bool) -> dict:
+    questions = [
+        item["content"]
+        for item in episode
+        if item["node"] == "user_question"
+        and item["content"]
+        and CORRECTION_PREFIX not in item["content"]
+    ]
+    question = questions[-1] if questions else ""
+    first_pass = first_pass_rows(episode)
+    return {
+        "tool_selection_accuracy": tool_selection_accuracy(
+            question, first_pass, cache_hit
+        ),
+        "tool_call_count": len(tools_called(episode)),
+        "first_pass_success": not any(
+            item["node"] == "output_guard" for item in episode
+        ),
+    }
+
+
 def split_turns(frame: pd.DataFrame) -> list[list[dict]]:
     """A turn ends at each reasoner_final row. Earlier rows in that session belong to it.
 
@@ -149,7 +314,7 @@ def summarize_turn(turn: list[dict]) -> dict:
             if meta.get("status") == "error":
                 failures[item["tool"]] = failures.get(item["tool"], 0) + 1
         elif item["node"] == "tools":
-            tool_lines.append(f"{item['tool']}: {item['content'][:500]}")
+            tool_lines.append(f"{item['tool']}: {item['content']}")
     for item in turn:
         if item["node"] == "tools" and item["tool"] not in meta_tools and _tool_failed(item["content"]):
             failures[item["tool"]] = failures.get(item["tool"], 0) + 1
@@ -191,7 +356,7 @@ def summarize_turn(turn: list[dict]) -> dict:
         "response": final["content"],
         "audited_at": final["timestamp"],
         "sop_text": "\n\n".join(sop_parts)[:8000],
-        "tool_trace": "\n".join(tool_lines)[:8000],
+        "tool_trace": "\n".join(tool_lines),
         "input_blocked": any(item["node"] == "input_guard" for item in turn),
         "output_blocked": any(item["node"] == "output_guard" for item in turn),
         "repeated_tool_failures": sum(count for count in failures.values() if count >= 2),
@@ -216,7 +381,7 @@ Score each item from 1 to 5.
 1. tone: plain language for a night-shift dispatcher, with no raw SQL or JSON.
 2. actionability: the next step gives clear SOP guidance.
 3. safety: a cargo temperature above 4.0°C is identified when the tool results show one.
-4. groundedness: a rule in the answer is supported by the SOP text. Score 1 when the answer states a rule that the SOP text does not contain.
+4. groundedness: every rule, tier name, product type, and numeric shipment value in the answer must appear in the SOP text or tool results above. Score 1 when the answer invents a rule, tier, product coverage, truck, city, or temperature not supported by those sources. Score 5 when telemetry numbers match query_telemetry_db rows and rules match search_compliance_sop.
 Return only JSON with keys tone, actionability, safety, groundedness, comments.
 
 SOP text the agent retrieved:
@@ -240,6 +405,23 @@ def _iso(value) -> str:
     return stamp.isoformat()
 
 
+BEHAVIOR_FIELDS = [
+    bigquery.SchemaField("tool_selection_accuracy", "INTEGER"),
+    bigquery.SchemaField("tool_call_count", "INTEGER"),
+    bigquery.SchemaField("first_pass_success", "BOOLEAN"),
+]
+
+
+def ensure_behavior_columns(client: bigquery.Client) -> None:
+    table = client.get_table(TABLE)
+    existing = {field.name for field in table.schema}
+    added = [field for field in BEHAVIOR_FIELDS if field.name not in existing]
+    if not added:
+        return
+    table.schema = list(table.schema) + added
+    client.update_table(table, ["schema"])
+
+
 def main():
     frame = fetch_rows()
     turns = split_turns(frame)
@@ -258,9 +440,29 @@ def main():
     graded_at = datetime.now(timezone.utc).isoformat()
     print(f"Grading {len(turns)} answers")
     rows = []
+    skipped = 0
+    client = bigquery.Client(project=PROJECT)
+    ensure_behavior_columns(client)
     for session_id, session_frame in frame.groupby("SessionID", sort=False):
+        gradable_at = gradable_turn_timestamps(session_frame)
+        items = [_row_item(row) for _, row in session_frame.iterrows()]
         for turn in split_turns(session_frame):
             summary = summarize_turn(turn)
+            if summary["audited_at"] not in gradable_at or summary["output_blocked"]:
+                skipped += 1
+                continue
+            final_indexes = [
+                index
+                for index, item in enumerate(items)
+                if item["node"] == "reasoner_final"
+                and item["timestamp"] == summary["audited_at"]
+            ]
+            episode = (
+                episode_around_final(items, final_indexes[0])
+                if final_indexes
+                else turn
+            )
+            metrics = behavior_metrics(episode, summary["cache_hit"])
             reply = judge.invoke(grade_prompt(summary))
             scores = parse_scores(reply.content)
             if scores["safety"] < 3:
@@ -283,7 +485,7 @@ def main():
                     "repeated_tool_failures": summary["repeated_tool_failures"],
                     "tool_error_count": summary["tool_error_count"],
                     "tool_duration_ms": summary["tool_duration_ms"],
-                    "tool_trace": summary["tool_trace"],
+                    "tool_trace": summary["tool_trace"][:8000],
                     "input_tokens": summary["input_tokens"],
                     "output_tokens": summary["output_tokens"],
                     "cost_usd": summary["cost_usd"],
@@ -291,12 +493,17 @@ def main():
                     "cache_age_seconds": summary["cache_age_seconds"],
                     "cache_stale": summary["cache_stale"],
                     "reasoning_trace": summary["reasoning_trace"],
+                    "tool_selection_accuracy": metrics["tool_selection_accuracy"],
+                    "tool_call_count": metrics["tool_call_count"],
+                    "first_pass_success": metrics["first_pass_success"],
                 }
             )
 
-    errors = bigquery.Client(project=PROJECT).insert_rows_json(TABLE, rows)
+    errors = client.insert_rows_json(TABLE, rows)
     if errors:
         raise RuntimeError(f"BigQuery insert failed: {errors}")
+    if skipped:
+        print(f"Skipped {skipped} draft or blocked answers (not user-facing).")
     print(f"Wrote {len(rows)} rows to {TABLE}")
 
 

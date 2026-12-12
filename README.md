@@ -45,13 +45,13 @@ The provider only accepts tokens whose repository is `bikramCB/cold-chain-logist
 
 ## When a tool fails
 
-The console limits a bad SQL, weather, or rule-book call instead of waiting on it. The full list is in [docs/instrutions.md](docs/instrutions.md) under Phase 3.
+A failed tool still returns a sentence that starts with `error:`. The chat keeps going. The dispatcher sees an answer card. The error text is under **Show the checks behind this answer**. The plain-language walk-through, including what the screen shows when one tool or a pair of tools is down, is in [docs/instrutions.md](docs/instrutions.md) under Phase 3, "When a tool fails".
 
-- Each tool runs at most twice per question.
-- SQL and the rule book time out at 8 seconds. Weather times out at 6 seconds and is tried once more.
-- After three connection failures in a minute, that service is skipped for 30 seconds.
-- The agent stops after 8 steps instead of calling tools forever.
-- If shipment records cannot be read, the screen does not guess a cargo temperature. It tells the dispatcher to contact the driver and to escalate a High Risk shipment with delay probability above 0.65.
+- Only weather tries again: once, after 0.4 seconds, and only for a timeout, a dropped connection, or HTTP 500. The shipment database and the rule book do not try again.
+- Each tool may run twice per question. The third call of that tool stops. The other tools still have their own two calls.
+- Three connection failures of one tool in 60 seconds skip that tool for 30 seconds. A dead database does not skip weather or the rule book.
+- The whole question stops after 8 steps, even if each tool is still under its two-call cap.
+- If shipment records cannot be read and the draft still states a cargo temperature, the screen does not show that draft. It tells the dispatcher to contact the driver and to escalate a High Risk shipment with delay probability above 0.65.
 
 ## What this pipeline does not deploy
 

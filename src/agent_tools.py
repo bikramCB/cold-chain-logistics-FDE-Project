@@ -96,7 +96,7 @@ else :
     INDEX_NAME = "fde-sop-index-local"
 
 vector_store = PineconeVectorStore(index_name=INDEX_NAME, embedding=embeddings)
-retriever = vector_store.as_retriever(search_kwargs={"k": 2})
+retriever = vector_store.as_retriever(search_kwargs={"k": 3})
 
 # One dispatcher turn may call each tool twice. The third call is refused.
 MAX_CALLS_PER_TURN = 2

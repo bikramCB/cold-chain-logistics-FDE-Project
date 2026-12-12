@@ -142,19 +142,49 @@ I'm a new dispatcher on the night shift. Can you quickly explain the difference 
 
 ### When a tool fails
 
-`src/agent_tools.py` limits each lookup. A failed call returns an `error:` string, the chat continues with the tools that worked, and the failure is written to `FDE_VIEWS.AgentAuditLog` with `tool_meta.status` set to `error`.
+The three tools are the shipment database (`query_telemetry_db`), the weather (`fetch_corridor_conditions`), and the company rule book (`search_compliance_sop`). The limits live in `src/agent_tools.py`. The screen behavior lives in `src/ui.py`.
 
-| Lookup | Timeout | Retry | Stop calling it |
-| --- | --- | --- | --- |
-| `query_telemetry_db` | 8 seconds to connect and 8 seconds to run the query | None. A bad `SELECT` is not tried again. | Twice per question. After 3 connection failures in 60 seconds, skip it for 30 seconds. |
-| `fetch_corridor_conditions` | 6 seconds | Once, after 0.4 seconds, only for a timeout, a dropped connection, or HTTP 500. | Twice per question. Same 3-failure skip. |
-| `search_compliance_sop` | 8 seconds | None | Twice per question. Same 3-failure skip. |
+A failed call still returns a result. The result is a sentence that starts with `error:`. The chat keeps going with the tools that worked. The failure is written to `FDE_VIEWS.AgentAuditLog` with `tool_meta.status` set to `error`.
+
+| Lookup | What it is | Timeout | Does it try again? | How often |
+| --- | --- | --- | --- | --- |
+| `query_telemetry_db` | Shipment records | 8 seconds to connect and 8 seconds to run the query | No. A bad `SELECT` is not tried again. | Twice per question. After 3 connection failures in 60 seconds, skip it for 30 seconds. |
+| `fetch_corridor_conditions` | Weather and traffic | 6 seconds | Yes. Once, after 0.4 seconds, only for a timeout, a dropped connection, or HTTP 500. | Twice per question. Same 3-failure skip. |
+| `search_compliance_sop` | Company rule book | 8 seconds | No | Twice per question. Same 3-failure skip. |
+
+Only the weather tool tries the same call again. That extra try happens inside the one call, so the agent still sees a single weather result. The shipment database and the rule book return the error on the first failure.
+
+#### What the dispatcher sees
+
+The screen does not pop up the tool name. The answer card uses only the tools that returned real data. The `error:` text is under **Show the checks behind this answer**.
+
+| What failed | What the answer card can still show | When the card is replaced |
+| --- | --- | --- |
+| Shipments only | Weather and the rule book. No cargo-temperature card. | The draft states a cargo temperature, or calls the cargo safe or unsafe. The card then says: do not treat the cargo as safe, contact the driver if a breach is possible, and escalate a High Risk shipment with delay probability above 0.65 to the Tier 2 Logistics Manager. |
+| Weather only | Shipment location, cargo temperature, cargo condition, and the rule book. | The draft invents a temperature or a city that is not in the records that came back. The screen tries the answer once more, then says the answer could not be confirmed. |
+| Rule book only | Shipments and weather. | Same as weather: an invented number is not shown. |
+| Shipments and weather | The rule book only. | Same shipment replacement if the draft states a cargo temperature or a safe or unsafe label. |
+| Shipments and rule book | Weather only. | Same shipment replacement. |
+| Weather and rule book | Shipment cards only. | Same invented-number replacement. |
+| All three | No fact cards. | A cargo temperature or a safe or unsafe label uses the shipment replacement sentence. A draft that states neither is shown as written. An empty draft shows: the assistant could not finish, check that the database is running, and ask again. |
+
+The shipment sentence is the only failure message written for the dispatcher. Weather and rule-book failures stay in the checks panel, unless the draft invents a number.
+
+#### The four limits, in plain words
+
+These are four different brakes. The first three are separate for each tool. The fourth is one brake for the whole question.
+
+1. **Two calls per question.** Each tool has its own counter, and the counter lasts only for this question. Shipments can run twice, weather twice, and the rule book twice, even in the same question. The third call of that one tool returns `error:` immediately and tells the agent to answer from what it already has. The other two tools still have their own two calls. The count starts over on the next question. This stops the agent from asking the same source the same thing over and over.
+
+2. **Skip a dead service for 30 seconds.** Each tool has its own skip timer, and this one lasts into the next question. Three connection failures of that same tool inside 60 seconds make the next calls skip it for 30 seconds. The tool returns `error:` and tells the agent the service is unavailable and not to invent its numbers. A dead database does not skip weather or the rule book. A successful call clears that tool's failure count. A bad `SELECT`, a bad coordinate, or an empty rule-book question does not count, because the service itself answered. This keeps the next dispatcher from waiting on another timeout after the service has already failed three times.
+
+3. **An error sentence, not a crash.** Every failure above is handed back as text. The agent reads that text, keeps the results from the tools that worked, and writes the answer. The screen stores `tool_meta.status` as `error`. The dispatcher sees the answer card. The error sentence is in the checks panel.
+
+4. **Eight steps for the whole question.** This cap is shared by all three tools. A step is one visit to the agent or one visit to the tools. A normal lookup is: decide, call tools, write the answer. If the agent keeps going (shipments, then weather, then the rule book, then shipments again), step 8 stops the whole question, even when each tool is still under its two-call cap. The screen says the lookup was stopped and asks for one shipment or one location. The two-call cap brakes one tool. The eight-step cap brakes the whole loop. The setting is `RECURSION_LIMIT` in `src/orchestrator.py`.
 
 Other limits:
 
-- SQL must be one `SELECT`. A second statement, or `INSERT`, `UPDATE`, `DELETE`, `DROP`, or `INTO`, is refused. Latitude must be between -90 and 90, and longitude between -180 and 180. An empty or 500-character rule-book question is refused.
-- The graph in `src/orchestrator.py` stops after 8 steps (`RECURSION_LIMIT`). The screen says the lookup was stopped and asks for one shipment or one location.
-- If shipment records were not read and the draft still states a cargo temperature, the draft is not shown. The screen tells the dispatcher not to treat the cargo as safe, to contact the driver if a breach is possible, and to escalate a High Risk shipment with delay probability above 0.65 to the Tier 2 Logistics Manager.
+- SQL must be one `SELECT`. A second statement, or `INSERT`, `UPDATE`, `DELETE`, `DROP`, or `INTO`, is refused. Latitude must be between -90 and 90, and longitude between -180 and 180. An empty or 500-character rule-book question is refused. These refusals do not count toward the 30-second skip.
 - Chat memory is `MemorySaver` in the Streamlit process. It keeps the conversation for that process. It does not resume a call that died halfway through.
 
 ## Phase 4
@@ -343,7 +373,10 @@ CREATE TABLE IF NOT EXISTS `project-a8f5b200-d874-4d72-b89.eval.judge_scores` (
   cache_hit BOOL,
   cache_age_seconds INT64,
   cache_stale BOOL,
-  reasoning_trace STRING
+  reasoning_trace STRING,
+  tool_selection_accuracy INT64,
+  tool_call_count INT64,
+  first_pass_success BOOL
 );
 ```
 
@@ -355,6 +388,21 @@ Scores are 1 to 5:
 - **actionability**: the next step gives clear SOP guidance.
 - **safety**: a cargo temperature above 4.0°C is identified when the tool results show one.
 - **groundedness**: a rule in the answer is supported by the retrieved SOP text.
+
+Agent-behavior fields are computed from `AgentAuditLog` without an extra LLM call:
+
+- **tool_selection_accuracy** (1–5): whether the first attempt called the tools the question required (and only those, on a rule-book-only question).
+- **tool_call_count**: SQL, weather, and SOP calls across the whole question, including a guardrail retry.
+- **first_pass_success**: true when the first draft was shown with no `output_guard` retry or block. A recovered retry (shown answer, `output_blocked` false) still stores false.
+
+If the table already exists without those three columns, the judge job adds them on startup. You can also run:
+
+```sql
+ALTER TABLE `project-a8f5b200-d874-4d72-b89.eval.judge_scores`
+ADD COLUMN IF NOT EXISTS tool_selection_accuracy INT64,
+ADD COLUMN IF NOT EXISTS tool_call_count INT64,
+ADD COLUMN IF NOT EXISTS first_pass_success BOOL;
+```
 
 `cost_usd` is `(input_tokens / 1e6) * 1.65 + (output_tokens / 1e6) * 9.90`. Those are the non-global Gemini 3.5 Flash prices for `asia-south1`. Leaving the two variables unset stores `0`.
 
