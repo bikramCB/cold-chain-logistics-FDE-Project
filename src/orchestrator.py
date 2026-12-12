@@ -92,7 +92,7 @@ elif AGENT_LLM_SETTING == "GEMINI":
         vertexai=True,
         project=project,
         location=location,
-        max_output_tokens=2048,
+        max_output_tokens=4096,
     )
 
 else:  # FALLBACK / DEFAULT RUNNER MODE

@@ -129,6 +129,8 @@ These describe the console that is running now. The table above is the later 1,0
 
 `screen_input` and `check_answer` in `src/guardrails.py` are regular expressions, substring checks, and number comparisons. They stay on the request path and add about a millisecond. A flagged draft calls Gemini one more time before the dispatcher sees an answer, and that rewrite takes seconds. Replacing these checks with a second model, such as Llama-Guard or another Gemini call on every turn, would add that model wait to the turns that are already fine.
 
+The depot names San Bernardino and Inland Empire are location claims only on the `Where:` line. A temperature the answer says is not defined in the rule book is not an invented reading. The word `safety` is not a claim that the cargo is safe. Those three checks used to spend a second Gemini call, and sometimes withhold the answer, on drafts that already matched the records. Gemini's answer budget is `max_output_tokens=4096` in `src/orchestrator.py`, because thinking tokens share the cap. At 2048 the text stopped before the action steps, which also made the guardrail see an unfinished draft.
+
 ### SOP cache in process memory
 
 `src/sop_cache.py` is a thread-safe dictionary in the Streamlit process. The key is the session and the question. It stores policy answers only, for `SOP_CACHE_IDLE_SECONDS` of idle time and at most `SOP_CACHE_MAX_AGE_SECONDS`. It does not store fleet or weather answers. A second VM cannot see the dictionary, so a load balancer causes cache misses. Gemini temperature is `1.0`, so the new answer can also be worded differently. Sharing one SOP answer across sessions would show one dispatcher's saved reply to another person.
@@ -136,6 +138,8 @@ These describe the console that is running now. The table above is the later 1,0
 ### Scores at night, traces immediately
 
 `evals/run_judge_job.py` runs as the Cloud Run job `eval-judge` at 02:00 Asia/Kolkata. The live chat does not wait for a score, and it does not spend judge tokens during the turn. The score is missing until that job finishes. The question, tool text, token counts, and durations are already in `FDE_VIEWS.AgentAuditLog` when the turn ends. The job reads that table at `10.128.0.2` through the default VPC. If that connection fails, BigQuery `eval.judge_scores` gets no new rows. The table is used as an append log. SQL does not enforce that a row can never be updated.
+
+The job grades a `reasoner_final` row only when that answer was shown. A draft followed by `output_guard` / `retry`, or by `output_guard` / `blocked`, is skipped. For a shown retry, one BigQuery row covers the original question and the retry: tool text, token counts, and tool time from both attempts. `output_blocked` is true only when the guardrail tool is `blocked`. A retry flag on an earlier draft does not mark the shown answer as blocked, and it does not attach the previous question's block to the next question. A turn that never wrote `reasoner_final` is not graded and is not folded into the next answer. After this change, rebuild the `eval-judge` image and update the Cloud Run job. The Streamlit deploy does not do that.
 
 ### The judge is a job, and SQL stays private
 
@@ -147,7 +151,9 @@ The rule book is Pinecone. Live fleet state is `FDE_VIEWS.VW_ACTIVE_FLEET`. The 
 
 ### What the audit row costs
 
-Each turn stores the question, tool text, token counts, and `duration_ms`. `Content` is `NVARCHAR(MAX)`, so the SQL row is the storage that grows. The judge then spends tokens rereading those rows. The BigQuery insert fee is the small part. `cost_usd` is computed from `GEMINI_INPUT_USD_PER_MILLION` and `GEMINI_OUTPUT_USD_PER_MILLION`. A model change or a price change means updating those variables on the Cloud Run job. Rows already in `eval.judge_scores` keep the price from the run that wrote them.
+Each turn stores the question, tool text, token counts, and `duration_ms`. `Content` is `NVARCHAR(MAX)`, so the SQL row is the storage that grows. The judge then spends tokens rereading those rows. The BigQuery insert fee is the small part. `cost_usd` is computed from `GEMINI_INPUT_USD_PER_MILLION` and `GEMINI_OUTPUT_USD_PER_MILLION` ($1.65 and $9.90 per million for `gemini-3.5-flash` in `asia-south1`). A model change or a price change means updating those variables on the Cloud Run job. Rows already in `eval.judge_scores` keep the price from the run that wrote them.
+
+Session cost is the sum of `usage` rows in `AgentAuditLog` for that `SessionID`, priced with those two rates. Session wait is the sum of `response_meta.response_ms`. Tool time is the sum of `tool_meta.duration_ms`. Summing `cost_usd` in `eval.judge_scores` is not the session total: the judge omits turns with no final answer, and it does not include its own scoring tokens. The 12 Dec 2026 audit export is the worked example in [instrutions.md](instrutions.md) under Phase 7. One question there was about $0.10 and one minute. The next session was about $0.49 and 4.5 minutes of dispatcher wait across nine completed waits.
 
 ## What must keep working
 

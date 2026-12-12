@@ -53,6 +53,18 @@ A failed tool still returns a sentence that starts with `error:`. The chat keeps
 - The whole question stops after 8 steps, even if each tool is still under its two-call cap.
 - If shipment records cannot be read and the draft still states a cargo temperature, the screen does not show that draft. It tells the dispatcher to contact the driver and to escalate a High Risk shipment with delay probability above 0.65.
 
+## What the answer is allowed to say
+
+The Gemini answer budget in `src/orchestrator.py` is `max_output_tokens=4096`. Thinking tokens share that budget. At 2048 the answer was cut off before **What to do next**.
+
+`check_answer` in `src/guardrails.py` compares the draft with the tool rows before the dispatcher sees it. Three checks were matching good answers:
+
+- **San Bernardino** and **Inland Empire** are the overflow depot in the rule book. They count as the truck's location only on the `Where:` line.
+- A temperature on a line that says the rule book does not define that product (for example frozen seafood at -18°C) is not treated as an invented reading.
+- The words `safety` and `defined` are not read as a claim that the cargo is safe or fine.
+
+A failed check writes one `output_guard` row with tool `retry` and runs the draft again. It does not write a second `user_question` row. If the retry still fails, the row's tool is `blocked` and the dispatcher sees the fallback sentence. Measured session cost and wait for the 12 Dec 2026 chats are in [docs/instrutions.md](docs/instrutions.md) under Phase 7.
+
 ## What this pipeline does not deploy
 
 - The SQL Server VM `instance-20261102-102739` in `us-central1-c`.

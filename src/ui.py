@@ -754,12 +754,6 @@ if app_mode == "🧊 Dispatch Console":
                                     tool_name="retry",
                                     content="\n".join(issues),
                                 )
-                                write_audit_log(
-                                    session_id=st.session_state.thread_id,
-                                    node_name="user_question",
-                                    tool_name="dispatcher",
-                                    content=user_input,
-                                )
                                 retried, retry_traces, retry_stop = run_agent_turn(
                                     correction_message(issues), status
                                 )

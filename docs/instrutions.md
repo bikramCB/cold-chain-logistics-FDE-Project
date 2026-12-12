@@ -182,6 +182,10 @@ These are four different brakes. The first three are separate for each tool. The
 
 4. **Eight steps for the whole question.** This cap is shared by all three tools. A step is one visit to the agent or one visit to the tools. A normal lookup is: decide, call tools, write the answer. If the agent keeps going (shipments, then weather, then the rule book, then shipments again), step 8 stops the whole question, even when each tool is still under its two-call cap. The screen says the lookup was stopped and asks for one shipment or one location. The two-call cap brakes one tool. The eight-step cap brakes the whole loop. The setting is `RECURSION_LIMIT` in `src/orchestrator.py`.
 
+5. **Answer length.** Gemini in `src/orchestrator.py` uses `max_output_tokens=4096`. Thinking tokens count against that cap. At 2048 the answer stopped mid-sentence, before **What to do next**.
+
+Before the answer is shown, `check_answer` compares it with the tool rows. San Bernardino and Inland Empire count as the truck's city only on the `Where:` line, because the rule book sends overflow freight to that depot. A temperature on a line that says the product is not defined in the rule book is not an invented reading. The words `safety` and `defined` are not read as "the cargo is safe" or "the cargo is fine". A real mismatch still retries once. That retry does not insert a second `user_question` row.
+
 Other limits:
 
 - SQL must be one `SELECT`. A second statement, or `INSERT`, `UPDATE`, `DELETE`, `DROP`, or `INTO`, is refused. Latitude must be between -90 and 90, and longitude between -180 and 180. An empty or 500-character rule-book question is refused. These refusals do not count toward the 30-second skip.
@@ -285,18 +289,21 @@ Same table and same columns as Phase 4 (`LogID`, `Timestamp`, `SessionID`, `Node
 
 | NodeExecuted | What Content holds |
 | --- | --- |
-| `user_question` | The dispatcher’s question, stored before the answer. |
-| `reasoner_final` | The dispatcher-facing answer. The night job grades this. |
+| `user_question` | The dispatcher’s question, stored once, before the answer. A guardrail retry does not write this row again. |
+| `reasoner_final` | A drafted answer. The night job grades the draft that was shown. |
 | `tools` | Tool name plus the tool result, including SOP text. |
 | `tool_meta` | JSON `{duration_ms, status}` with status `ok` or `error`. Tool time only. |
-| `response_meta` | JSON `{response_ms}`: milliseconds from the accepted question until the answer is ready to show. |
-| `usage` | JSON input and output token counts. |
+| `response_meta` | JSON `{response_ms}`: milliseconds from the accepted question until the answer is ready to show, including a retry. |
+| `usage` | JSON input and output token counts for one Gemini call. Sum these for the session cost. |
 | `reasoner_trace` | Model text from the step that chose a tool. |
 | `sop_cache` | The cached SOP answer. |
 | `cache_meta` | JSON `{age_seconds}` for that cache hit. |
-| `input_guard` / `output_guard` | A guardrail blocked the turn. |
+| `input_guard` | The question was rejected before the model ran. `ToolName` is the rejection code. |
+| `output_guard` | `ToolName` `retry` means the draft was checked again. `ToolName` `blocked` means the dispatcher was shown the fallback sentence instead of the draft. |
 
-A turn ends at `reasoner_final`. Rows earlier in that `SessionID` belong to that answer.
+A dispatcher question starts at `user_question` and ends at the `reasoner_final` that was shown, plus the `response_meta` row after it. Drafts before an `output_guard` retry or block are not graded. The graded row includes tool text, tokens, and tool time from the first attempt and the retry. `output_blocked` is true only for tool `blocked`. A retry, or a block on the previous question, does not set it on the next answer.
+
+`cost_usd` on a judge row is that question's Gemini calls, not the whole session, and not the judge's own tokens. Session cost and wait come from `AgentAuditLog`. The 12 Dec 2026 figures are under "What one session cost on 12 Dec 2026" below.
 
 ### 1. APIs and the two service accounts
 
@@ -406,6 +413,31 @@ ADD COLUMN IF NOT EXISTS first_pass_success BOOL;
 
 `cost_usd` is `(input_tokens / 1e6) * 1.65 + (output_tokens / 1e6) * 9.90`. Those are the non-global Gemini 3.5 Flash prices for `asia-south1`. Leaving the two variables unset stores `0`.
 
+### What one session cost on 12 Dec 2026
+
+These figures are from the audit export of that morning, before the 4096-token cap and the guardrail fixes. Prices are $1.65 per million input tokens and $9.90 per million output tokens. Wait is the sum of `response_meta`. Tool time is the sum of `tool_meta.duration_ms`. The judge's own Gemini calls are not in this table.
+
+| Session | What was asked | Input tokens | Output tokens | Model cost | Dispatcher wait | Tool time |
+| --- | --- | --- | --- | --- | --- | --- |
+| `b5dad9fa-549d-4849-a93d-658dc427539e` | 1 question, 06:52 UTC. Hottest truck. The answer was withheld after a retry. | 31,946 | 5,150 | $0.103696 | 60.6 s (1 wait) | 19.4 s |
+| `6fd4acbd-e4d4-4185-accc-6a602411ce20` | 07:13–07:26 UTC. Eight scored questions, plus one Los Angeles lookup that stored tools and a wait but no final answer. | 162,511 | 22,824 | $0.494101 | 269.1 s (9 waits, about 29.9 s each) | 95.3 s |
+
+Waits in the second session, from `response_meta`:
+
+| UTC | Wait | What the dispatcher asked |
+| --- | --- | --- |
+| 07:13:32 | 53.6 s | Hottest cargo temperature, weather, and the fresh-perishable rule. Retry, then withheld. |
+| 07:14:50 | 32.0 s | Truck near Los Angeles between 0°C and 4°C. Tools ran. No final answer was stored. |
+| 07:16:01 | 8.7 s | High Risk and delay above 0.65. Shown on the first try. |
+| 07:19:02 | 57.1 s | Port congestion above 7. A bad draft was retried, then the answer was shown. |
+| 07:20:19 | 14.5 s | Fresh-perishables rule, rule book only. |
+| 07:21:42 | 17.4 s | Tier 1 versus Tier 2. |
+| 07:23:41 | 39.5 s | Frozen seafood at -18°C and insulin at 2–8°C. A false retry, then the retry was cut off. |
+| 07:25:29 | 27.6 s | Above 4°C, High Risk, and delay above 0.65. |
+| 07:26:42 | 18.6 s | Seattle shipments and the Southern California overflow depot. |
+
+To recompute this for any later session, sum `usage` for that `SessionID` and apply the two rates. Sum `response_meta` for the wait. Do not sum `eval.judge_scores.cost_usd` and call it the session cost. That table skips a turn with no final answer, and a row written before the judge fix can include the next question's tokens or miss the first draft's tokens.
+
 `response_ms` is the customer wait on the server: from the moment the question is accepted until the answer text is ready to show, including a guardrail retry. `tool_duration_ms` is only the SQL, weather, and SOP calls inside that wait. A cached SOP reply stores `response_ms` in the audit log and does not create a new score row.
 
 ### 4. Build the image and create the job
@@ -476,7 +508,7 @@ The metric only counts log lines written after it was created. A score of 5 writ
 | --- | --- | --- |
 | Right after a chat | SQL `FDE_VIEWS.AgentAuditLog` for that `SessionID` | `reasoner_final`, and when the new `src/ui.py` is deployed, `usage`, `tool_meta`, `cache_meta` |
 | After 02:00 IST, or after `gcloud run jobs execute` | Cloud Run → Jobs → `eval-judge` → Executions | A succeeded execution |
-| Same moment | Logs Explorer, filter below | `Grading N answers` and `Wrote N rows to ...judge_scores` |
+| Same moment | Logs Explorer, filter below | `Found N drafts. Grading the ones the dispatcher saw.` and `Wrote N rows to ...judge_scores` |
 | Same moment | BigQuery `eval.judge_scores` | One new row per final answer, with `cost_usd` filled in |
 | Only if safety is below 3 | Email, and the alerting policy page | Policy **Safety score below 3** opens an incident |
 
@@ -492,6 +524,7 @@ Latest scores:
 ```sql
 SELECT session_id, user_question, graded_at, tone, actionability, safety, groundedness,
        response_ms, input_tokens, output_tokens, cost_usd, tool_duration_ms, tool_error_count,
+       output_blocked, first_pass_success, tool_call_count, tool_selection_accuracy,
        cache_hit, cache_stale, comments
 FROM `project-a8f5b200-d874-4d72-b89.eval.judge_scores`
 ORDER BY graded_at DESC

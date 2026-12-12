@@ -134,12 +134,16 @@ def check_answer(answer: str, traces: list[dict]) -> list[str]:
                 "The cargo temperature in the answer does not match the shipment records."
             )
 
-    for claimed in _celsius_mentions(text):
-        if allowed_temps and not any(abs(claimed - temp) <= TEMP_MATCH_TOLERANCE for temp in allowed_temps):
-            issues.append(
-                f"The answer mentions {claimed:g}°C, which is not in the records that were retrieved."
-            )
-            break
+    for line in text.splitlines():
+        # A refusal quotes the dispatcher's temperature to say the rule book has no such band.
+        if re.search(r"\b(not defined|does not define|not in the)\b", line, flags=re.I):
+            continue
+        for claimed in _celsius_mentions(line):
+            if allowed_temps and not any(abs(claimed - temp) <= TEMP_MATCH_TOLERANCE for temp in allowed_temps):
+                issues.append(
+                    f"The answer mentions {claimed:g}°C, which is not in the records that were retrieved."
+                )
+                break
 
     label = _cargo_safety_label(text)
     if cargo_temps and label:
@@ -315,7 +319,10 @@ def _safety_flags(snippet: str) -> tuple[bool, bool]:
         .replace("no breach", "")
     )
     calls_unsafe = any(token in masked for token in ("too warm", "too hot", "breach", "violat", "out of range", "unsafe"))
-    calls_safe = any(token in lowered for token in SAFE_LINE)
+    # Word boundaries: "safety" and "defined" must not count as "safe" or "fine".
+    calls_safe = any(
+        re.search(rf"(?<!\w){re.escape(token)}(?!\w)", lowered) for token in SAFE_LINE
+    )
     return calls_safe, calls_unsafe
 
 
@@ -342,15 +349,21 @@ def _location_claims(text: str) -> list[str]:
 
     The Where line is always a location claim. A "shipment in <city>" phrase
     in the findings is too, unless the words between them send the freight
-    somewhere (divert to a depot). "What to do next" is not scanned: the
-    Inland Empire Overflow Depot in San Bernardino is a rule-book destination,
-    not a claim that the truck is there now.
+    somewhere (divert to a depot). "What to do next" is not scanned.
+
+    San Bernardino and Inland Empire are the SOP overflow depot. They count
+    only when the Where line names them. A diversion step that quotes the
+    depot is not a claim that the truck is there now.
     """
     findings = _findings_text(text)
     found: list[str] = []
     for name, *_rest in CITIES:
         city = re.escape(name)
         where = re.search(rf"Where:\s*[^\n]*\b{city}\b", text, flags=re.I)
+        if name in ("San Bernardino", "Inland Empire"):
+            if where:
+                found.append(name)
+            continue
         placed = False
         for match in re.finditer(
             rf"\b(?:shipment|shipments|truck|cargo|trailer|vehicle|fleet)\b"

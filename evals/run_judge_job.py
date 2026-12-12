@@ -295,18 +295,23 @@ def split_turns(frame: pd.DataFrame) -> list[list[dict]]:
     return turns
 
 
-def summarize_turn(turn: list[dict]) -> dict:
-    final = next(item for item in reversed(turn) if item["node"] == "reasoner_final")
+def summarize_turn(episode: list[dict], final: dict) -> dict:
+    """Roll one dispatcher question, including a guardrail retry, into one score row.
+
+    `episode` is every audit row from the original question through this final
+    answer. A retry's `output_guard` row uses tool `retry`. Only tool `blocked`
+    means the dispatcher never saw the answer.
+    """
     sop_parts = [
         item["content"]
-        for item in turn
+        for item in episode
         if item["node"] == "tools" and item["tool"] == "search_compliance_sop" and item["content"]
     ]
     tool_lines = []
     meta_tools = set()
     failures = {}
     duration_ms = 0
-    for item in turn:
+    for item in episode:
         if item["node"] == "tool_meta":
             meta = _json_dict(item["content"])
             meta_tools.add(item["tool"])
@@ -315,13 +320,13 @@ def summarize_turn(turn: list[dict]) -> dict:
                 failures[item["tool"]] = failures.get(item["tool"], 0) + 1
         elif item["node"] == "tools":
             tool_lines.append(f"{item['tool']}: {item['content']}")
-    for item in turn:
+    for item in episode:
         if item["node"] == "tools" and item["tool"] not in meta_tools and _tool_failed(item["content"]):
             failures[item["tool"]] = failures.get(item["tool"], 0) + 1
 
     input_tokens = 0
     output_tokens = 0
-    for item in turn:
+    for item in episode:
         if item["node"] != "usage":
             continue
         usage = _json_dict(item["content"])
@@ -329,7 +334,7 @@ def summarize_turn(turn: list[dict]) -> dict:
         output_tokens += int(usage.get("output_tokens") or 0)
 
     cache_ages = []
-    for item in turn:
+    for item in episode:
         if item["node"] != "cache_meta":
             continue
         meta = _json_dict(item["content"])
@@ -337,11 +342,17 @@ def summarize_turn(turn: list[dict]) -> dict:
             cache_ages.append(int(meta["age_seconds"]))
 
     reasoning = "\n".join(
-        item["content"] for item in turn if item["node"] == "reasoner_trace" and item["content"]
+        item["content"] for item in episode if item["node"] == "reasoner_trace" and item["content"]
     )
-    questions = [item["content"] for item in turn if item["node"] == "user_question" and item["content"]]
+    questions = [
+        item["content"]
+        for item in episode
+        if item["node"] == "user_question"
+        and item["content"]
+        and CORRECTION_PREFIX not in item["content"]
+    ]
     response_ms = None
-    for item in turn:
+    for item in episode:
         if item["node"] != "response_meta":
             continue
         meta = _json_dict(item["content"])
@@ -357,15 +368,18 @@ def summarize_turn(turn: list[dict]) -> dict:
         "audited_at": final["timestamp"],
         "sop_text": "\n\n".join(sop_parts)[:8000],
         "tool_trace": "\n".join(tool_lines),
-        "input_blocked": any(item["node"] == "input_guard" for item in turn),
-        "output_blocked": any(item["node"] == "output_guard" for item in turn),
+        "input_blocked": any(item["node"] == "input_guard" for item in episode),
+        "output_blocked": any(
+            item["node"] == "output_guard" and item["tool"] == "blocked"
+            for item in episode
+        ),
         "repeated_tool_failures": sum(count for count in failures.values() if count >= 2),
         "tool_error_count": sum(failures.values()),
         "tool_duration_ms": duration_ms,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "cost_usd": round(cost, 6),
-        "cache_hit": any(item["node"] == "sop_cache" for item in turn),
+        "cache_hit": any(item["node"] == "sop_cache" for item in episode),
         "cache_age_seconds": cache_age,
         "cache_stale": cache_age is not None and cache_age >= MAX_CACHE_AGE,
         "reasoning_trace": reasoning[:8000],
@@ -438,7 +452,7 @@ def main():
         response_mime_type="application/json",
     )
     graded_at = datetime.now(timezone.utc).isoformat()
-    print(f"Grading {len(turns)} answers")
+    print(f"Found {len(turns)} drafts. Grading the ones the dispatcher saw.")
     rows = []
     skipped = 0
     client = bigquery.Client(project=PROJECT)
@@ -446,22 +460,14 @@ def main():
     for session_id, session_frame in frame.groupby("SessionID", sort=False):
         gradable_at = gradable_turn_timestamps(session_frame)
         items = [_row_item(row) for _, row in session_frame.iterrows()]
-        for turn in split_turns(session_frame):
-            summary = summarize_turn(turn)
-            if summary["audited_at"] not in gradable_at or summary["output_blocked"]:
+        for final_index, item in enumerate(items):
+            if item["node"] != "reasoner_final":
+                continue
+            if item["timestamp"] not in gradable_at:
                 skipped += 1
                 continue
-            final_indexes = [
-                index
-                for index, item in enumerate(items)
-                if item["node"] == "reasoner_final"
-                and item["timestamp"] == summary["audited_at"]
-            ]
-            episode = (
-                episode_around_final(items, final_indexes[0])
-                if final_indexes
-                else turn
-            )
+            episode = episode_around_final(items, final_index)
+            summary = summarize_turn(episode, item)
             metrics = behavior_metrics(episode, summary["cache_hit"])
             reply = judge.invoke(grade_prompt(summary))
             scores = parse_scores(reply.content)

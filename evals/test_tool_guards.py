@@ -113,10 +113,80 @@ def test_sop_diversion_to_san_bernardino_is_not_a_location_claim():
     body_claim = (
         "The cargo is too warm.\n"
         "- Cargo temperature: 40.0°C, too warm\n"
-        "The shipment is in San Bernardino.\n"
+        "### What this means\n"
+        "Divert the shipment to the Inland Empire Overflow Depot in San Bernardino.\n"
     )
-    issues = check_answer(body_claim, traces)
-    assert any("San Bernardino" in item for item in issues)
+    assert check_answer(body_claim, traces) == []
+
+    other_city = (
+        "The cargo is too warm.\n"
+        "- Cargo temperature: 40.0°C, too warm\n"
+        "The shipment is in Los Angeles.\n"
+    )
+    issues = check_answer(other_city, traces)
+    assert any("Los Angeles" in item for item in issues)
+
+
+def test_undefined_product_temperature_is_not_a_hallucination():
+    traces = [{
+        "type": "tool_output",
+        "name": "search_compliance_sop",
+        "content": "Fresh Perishables must remain between 0.0°C and 4.0°C.",
+    }]
+    answer = (
+        "### What this means\n"
+        "The company rule book does not define frozen seafood at -18°C.\n"
+        "### What we found\n"
+        "- Frozen seafood (-18°C): This product is not defined in the company rule book.\n"
+        "- Fresh perishables: 0.0°C to 4.0°C.\n"
+    )
+    assert check_answer(answer, traces) == []
+
+    invented = (
+        "### What this means\nThe cargo is too warm.\n"
+        "- Cargo temperature: 40.0°C, too warm\n"
+        "The hold was -18°C.\n"
+    )
+    issues = check_answer(invented, traces)
+    assert any("-18°C" in item for item in issues)
+
+
+def test_safety_limit_is_not_a_claim_that_cargo_is_safe():
+    traces = [{
+        "type": "tool_output",
+        "name": "query_telemetry_db",
+        "content": (
+            "COLUMNS: Latitude, Longitude, Current_Temperature_C\n"
+            "(36.01723361, -118.9517557, 39.99988649)\n"
+        ),
+    }, {
+        "type": "tool_output",
+        "name": "fetch_corridor_conditions",
+        "content": "Target GPS: 36.01723361, -118.9517557\nExternal Temp: 5.7°C\n",
+    }, {
+        "type": "tool_output",
+        "name": "search_compliance_sop",
+        "content": "If temperature exceeds 4.0°C, restart cooling. Divert to San Bernardino.",
+    }]
+    answer = (
+        "### What this means\n"
+        "The cargo is too warm because the temperature is far above the fresh-perishable safety limit.\n"
+        "### What we found\n"
+        "- Where: California (36.0172, -118.9518)\n"
+        "- Cargo temperature: 40.0°C, too warm\n"
+        "Outside temperature is 5.7°C.\n"
+        "### What to do next\n"
+        "Divert the shipment to the Inland Empire Overflow Depot (San Bernardino).\n"
+    )
+    assert check_answer(answer, traces) == []
+
+    called_safe = (
+        "### What this means\nThe cargo is safe.\n"
+        "- Where: California (36.0172, -118.9518)\n"
+        "- Cargo temperature: 40.0°C, fine\n"
+    )
+    issues = check_answer(called_safe, traces)
+    assert any("calls the cargo safe" in item for item in issues)
 
 
 def test_unreadable_shipment_records_block_a_cargo_claim():
