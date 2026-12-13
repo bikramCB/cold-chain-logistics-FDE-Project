@@ -303,7 +303,7 @@ Same table and same columns as Phase 4 (`LogID`, `Timestamp`, `SessionID`, `Node
 
 A dispatcher question starts at `user_question` and ends at the `reasoner_final` that was shown, plus the `response_meta` row after it. Drafts before an `output_guard` retry or block are not graded. The graded row includes tool text, tokens, and tool time from the first attempt and the retry. `output_blocked` is true only for tool `blocked`. A retry, or a block on the previous question, does not set it on the next answer.
 
-`cost_usd` on a judge row is that question's Gemini calls, not the whole session, and not the judge's own tokens. Session cost and wait come from `AgentAuditLog`. The 12 Dec 2026 figures are under "What one session cost on 12 Dec 2026" below.
+`cost_usd` on a judge row is that question's Gemini calls, not the whole session, and not the judge's own tokens. Session cost and wait come from `AgentAuditLog`. The 12 Dec 2026 figures are under "What one session cost on 12 Dec 2026" below. The 13 Dec 2026 seven-question run is under "What one session cost on 13 Dec 2026".
 
 ### 1. APIs and the two service accounts
 
@@ -437,6 +437,27 @@ Waits in the second session, from `response_meta`:
 | 07:26:42 | 18.6 s | Seattle shipments and the Southern California overflow depot. |
 
 To recompute this for any later session, sum `usage` for that `SessionID` and apply the two rates. Sum `response_meta` for the wait. Do not sum `eval.judge_scores.cost_usd` and call it the session cost. That table skips a turn with no final answer, and a row written before the judge fix can include the next question's tokens or miss the first draft's tokens.
+
+### What one session cost on 13 Dec 2026
+
+These figures are from the audit export of session `15ed7736-2f01-451d-abf1-3c20396d94ce`, after the 4096-token cap and the guardrail fixes. Same prices: $1.65 per million input tokens and $9.90 per million output tokens. The judge's own Gemini calls are not in this table. Seven questions were asked. The Seattle question was asked twice, so the log has eight waits. The port-congestion retry still failed the check, and the dispatcher was shown the fallback sentence.
+
+| Session | What was asked | Input tokens | Output tokens | Model cost | Dispatcher wait | Tool time |
+| --- | --- | --- | --- | --- | --- | --- |
+| `15ed7736-2f01-451d-abf1-3c20396d94ce` | 10:25–10:42 UTC. Seven questions, 28 Gemini calls. One Seattle wait stored tools and no final answer. | 124,697 | 18,385 | $0.387762 | 682.5 s (8 waits, about 85.3 s each) | 68.4 s |
+
+Waits in that session, from `response_meta`:
+
+| UTC | Wait | What the dispatcher asked |
+| --- | --- | --- |
+| 10:25:47 | 27.7 s | Hottest cargo temperature, weather, and the fresh-perishable rule. Shown on the first try. |
+| 10:27:49 | 58.2 s | High Risk and delay above 0.65. Shown on the first try. |
+| 10:31:25 | 160.7 s | Port congestion above 7. First draft retried. The retry still failed the check, so the fallback sentence was shown. |
+| 10:34:30 | 142.1 s | Fresh-perishables rule, rule book only. Shown on the first try. |
+| 10:35:28 | 20.9 s | Tier 1 versus Tier 2. Shown on the first try. |
+| 10:37:17 | 19.8 s | Frozen seafood at -18°C and insulin at 2–8°C. Shown on the first try. |
+| 10:42:12 | 223.5 s | Seattle shipments and the Southern California overflow depot. Tools ran. No final answer was stored. |
+| 10:42:59 | 29.5 s | Same Seattle question, asked again. Shown on the first try of this attempt. |
 
 `response_ms` is the customer wait on the server: from the moment the question is accepted until the answer text is ready to show, including a guardrail retry. `tool_duration_ms` is only the SQL, weather, and SOP calls inside that wait. A cached SOP reply stores `response_ms` in the audit log and does not create a new score row.
 

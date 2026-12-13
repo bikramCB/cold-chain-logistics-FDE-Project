@@ -63,7 +63,7 @@ The Gemini answer budget in `src/orchestrator.py` is `max_output_tokens=4096`. T
 - A temperature on a line that says the rule book does not define that product (for example frozen seafood at -18°C) is not treated as an invented reading.
 - The words `safety` and `defined` are not read as a claim that the cargo is safe or fine.
 
-A failed check writes one `output_guard` row with tool `retry` and runs the draft again. It does not write a second `user_question` row. If the retry still fails, the row's tool is `blocked` and the dispatcher sees the fallback sentence. Measured session cost and wait for the 12 Dec 2026 chats are in [docs/instrutions.md](docs/instrutions.md) under Phase 7.
+A failed check writes one `output_guard` row with tool `retry` and runs the draft again. It does not write a second `user_question` row. If the retry still fails, the row's tool is `blocked` and the dispatcher sees the fallback sentence. Measured session cost and wait for the 12 Dec 2026 chats and the 13 Dec 2026 seven-question run are in [docs/instrutions.md](docs/instrutions.md) under Phase 7.
 
 ## What this pipeline does not deploy
 
@@ -75,3 +75,4 @@ A failed check writes one `output_guard` row with tool `retry` and runs the draf
 
 - Setup of the two VMs, the database, and the nightly judge: [docs/instrutions.md](docs/instrutions.md)
 - How to scale past this single VM, and when not to: [docs/scaling.md](docs/scaling.md)
+- Situation, task, action, and result for describing this project: [docs/star.md](docs/star.md)
